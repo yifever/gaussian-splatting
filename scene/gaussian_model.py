@@ -63,6 +63,11 @@ class GaussianModel:
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
+        self.source_xyz_cpu = None
+        self.source_kdtree = None
+        self.densify_seed_max_distance = 0.0
+        self.densify_seed_pull = 1.0
+        self._source_kdtree_warning_printed = False
         self.setup_functions()
 
     def capture(self):
@@ -79,21 +84,41 @@ class GaussianModel:
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
+            self.source_xyz_cpu,
         )
     
     def restore(self, model_args, training_args):
-        (self.active_sh_degree, 
-        self._xyz, 
-        self._features_dc, 
-        self._features_rest,
-        self._scaling, 
-        self._rotation, 
-        self._opacity,
-        self.max_radii2D, 
-        xyz_gradient_accum, 
-        denom,
-        opt_dict, 
-        self.spatial_lr_scale) = model_args
+        source_xyz_cpu = None
+        if len(model_args) == 13:
+            (self.active_sh_degree,
+            self._xyz,
+            self._features_dc,
+            self._features_rest,
+            self._scaling,
+            self._rotation,
+            self._opacity,
+            self.max_radii2D,
+            xyz_gradient_accum,
+            denom,
+            opt_dict,
+            self.spatial_lr_scale,
+            source_xyz_cpu) = model_args
+        else:
+            (self.active_sh_degree,
+            self._xyz,
+            self._features_dc,
+            self._features_rest,
+            self._scaling,
+            self._rotation,
+            self._opacity,
+            self.max_radii2D,
+            xyz_gradient_accum,
+            denom,
+            opt_dict,
+            self.spatial_lr_scale) = model_args
+        if source_xyz_cpu is not None:
+            self.source_xyz_cpu = source_xyz_cpu
+            self.source_kdtree = None
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom
@@ -148,6 +173,8 @@ class GaussianModel:
 
     def create_from_pcd(self, pcd : BasicPointCloud, cam_infos : int, spatial_lr_scale : float):
         self.spatial_lr_scale = spatial_lr_scale
+        self.source_xyz_cpu = np.asarray(pcd.points, dtype=np.float32).copy()
+        self.source_kdtree = None
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda()
         fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
         features = torch.zeros((fused_color.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
@@ -177,6 +204,8 @@ class GaussianModel:
 
     def training_setup(self, training_args):
         self.percent_dense = training_args.percent_dense
+        self.densify_seed_max_distance = float(getattr(training_args, "densify_seed_max_distance", 0.0))
+        self.densify_seed_pull = max(0.0, min(1.0, float(getattr(training_args, "densify_seed_pull", 1.0))))
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
@@ -406,6 +435,40 @@ class GaussianModel:
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
+    def _nearest_source_points(self, xyz):
+        if self.source_xyz_cpu is None or self.source_xyz_cpu.shape[0] == 0:
+            return None, None
+        try:
+            from scipy.spatial import cKDTree
+        except Exception:
+            if not self._source_kdtree_warning_printed:
+                print("Warning: scipy is unavailable; densify_seed_max_distance is disabled.")
+                self._source_kdtree_warning_printed = True
+            return None, None
+        if self.source_kdtree is None:
+            self.source_kdtree = cKDTree(self.source_xyz_cpu)
+        distances, indices = self.source_kdtree.query(xyz.detach().cpu().numpy(), k=1, workers=-1)
+        nearest = torch.from_numpy(self.source_xyz_cpu[indices]).to(device=xyz.device, dtype=xyz.dtype)
+        distances = torch.from_numpy(np.asarray(distances, dtype=np.float32)).to(device=xyz.device, dtype=xyz.dtype)
+        return nearest, distances
+
+    def _clamp_split_points_to_source(self, xyz):
+        max_distance = self.densify_seed_max_distance
+        pull = self.densify_seed_pull
+        if max_distance <= 0.0 or pull <= 0.0 or xyz.shape[0] == 0:
+            return xyz
+        nearest, distances = self._nearest_source_points(xyz)
+        if nearest is None:
+            return xyz
+        far_mask = distances > max_distance
+        if not far_mask.any():
+            return xyz
+        direction = xyz - nearest
+        clamped = nearest + direction * (max_distance / distances.clamp_min(1e-7)).unsqueeze(-1)
+        adjusted = xyz.clone()
+        adjusted[far_mask] = torch.lerp(xyz[far_mask], clamped[far_mask], pull)
+        return adjusted
+
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
@@ -420,6 +483,7 @@ class GaussianModel:
         samples = torch.normal(mean=means, std=stds)
         rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
         new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+        new_xyz = self._clamp_split_points_to_source(new_xyz)
         new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
         new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
